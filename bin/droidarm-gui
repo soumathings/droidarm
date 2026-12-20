@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""droidarm-gui: a small graphical front end for droidarm.
+
+It does not manage containers itself. Every action runs the normal "droidarm" command, so the
+buttons here and the commands in a terminal always behave the same way.
+
+Administrator rights: containers need them. When you press "Unlock", your desktop shows its own
+password dialog (through pkexec) and starts one small helper. This program never sees, asks for
+or stores your password. It only sends the helper short requests such as "list my instances".
+
+How to read this file:
+  1. Settings
+  2. Helper        (talks to the administrator helper)
+  3. LogDialog     (a window that shows the output of a long job)
+  4. MainWindow    (everything you see)
+  5. start-up code and the optional menu launcher installer
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, GLib, Gtk
+except (ImportError, ValueError):
+    print("The graphical interface needs PyGObject and libadwaita.\n"
+          "  Arch and derivatives:  sudo pacman -S python-gobject libadwaita\n"
+          "  Debian and Ubuntu:     sudo apt install python3-gi gir1.2-adw-1\n"
+          "  Fedora:                sudo dnf install python3-gobject libadwaita\n"
+          "You can still use droidarm in a terminal: droidarm --help", file=sys.stderr)
+    sys.exit(1)
+
+# ---------------------------------------------------------------------------
+# 1. Settings
+# ---------------------------------------------------------------------------
+
+APP_ID = "io.github.soumathings.droidarm"
+APP_NAME = "droidarm"
+CLI = Path(__file__).resolve().parent / "droidarm"   # the command line tool next to this file
+REFRESH_SECONDS = 5                                    # how often the instance list updates
+
+
+def data_home():
+    """Same folder the command line tool uses, so both programs agree."""
+    if os.environ.get("DROIDARM_DATA_HOME"):
+        return Path(os.environ["DROIDARM_DATA_HOME"])
+    base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return Path(base) / "droidarm"
+
+
+# ---------------------------------------------------------------------------
+# 2. Helper
+# ---------------------------------------------------------------------------
+
+class Helper:
+    """Runs droidarm commands with administrator rights through one long lived helper process."""
+
+    def __init__(self):
+        self.process = None
+        self.pending = {}        # request id -> (function for output lines, function for the result)
+        self.next_id = 1
+        self.on_exit = None
+
+    @staticmethod
+    def elevation_command():
+        """How to ask for administrator rights without handling the password ourselves."""
+        # A SUDO_ASKPASS helper that you set up yourself wins over the default.
+        if os.environ.get("SUDO_ASKPASS") and shutil.which("sudo"):
+            return ["sudo", "-A"]
+        if shutil.which("pkexec"):
+            return ["pkexec"]
+        return None
+
+    @property
+    def running(self):
+        return self.process is not None and self.process.poll() is None
+
+    def start(self, on_exit):
+        elevate = self.elevation_command()
+        if elevate is None:
+            return False
+        command = elevate + ["env", "DROIDARM_DATA_HOME=" + str(data_home()),
+                             sys.executable, str(CLI), "_helper"]
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        self.on_exit = on_exit
+        threading.Thread(target=self._read, daemon=True).start()
+        return True
+
+    def run(self, args, on_line=None, on_done=None):
+        """Sends one droidarm command. on_line gets each output line, on_done gets the exit code."""
+        request_id = self.next_id
+        self.next_id += 1
+        self.pending[request_id] = (on_line, on_done)
+        try:
+            self.process.stdin.write(json.dumps({"id": request_id, "args": args}) + "\n")
+            self.process.stdin.flush()
+        except (OSError, ValueError):
+            del self.pending[request_id]
+            if on_done:
+                on_done(-1)
+
+    # The next three methods run in the background thread or are scheduled from it.
+    def _read(self):
+        for raw in self.process.stdout:
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            GLib.idle_add(self._dispatch, message)
+        GLib.idle_add(self._finished, self.process.wait())
+
+    def _dispatch(self, message):
+        entry = self.pending.get(message.get("id"))
+        if entry:
+            on_line, on_done = entry
+            if "line" in message and on_line:
+                on_line(message["line"])
+            if "done" in message:
+                del self.pending[message["id"]]
+                if on_done:
+                    on_done(message["done"])
+        return False
+
+    def _finished(self, code):
+        waiting = list(self.pending.values())
+        self.pending.clear()
+        for _on_line, on_done in waiting:
+            if on_done:
+                on_done(-1)
+        if self.on_exit:
+            self.on_exit(code)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 3. LogDialog
+# ---------------------------------------------------------------------------
+
+class LogDialog(Adw.Dialog):
+    """Shows the live output of a job. It cannot be closed until the job is finished."""
+
+    def __init__(self, title):
+        super().__init__(title=title, content_width=580, content_height=400, can_close=False)
+        self.view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                 wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=8, bottom_margin=8,
+                                 left_margin=10, right_margin=10)
+        self.buffer = self.view.get_buffer()
+        scroller = Gtk.ScrolledWindow(vexpand=True, child=self.view)
+        self.spinner = Gtk.Spinner(spinning=True)
+        self.status = Gtk.Label(label="Working, please wait...", xalign=0, hexpand=True)
+        self.close_button = Gtk.Button(label="Close", sensitive=False)
+        self.close_button.connect("clicked", lambda *_: self.close())
+        bottom = Gtk.Box(spacing=10, margin_top=8, margin_bottom=8, margin_start=12, margin_end=12)
+        for widget in (self.spinner, self.status, self.close_button):
+            bottom.append(widget)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(scroller)
+        box.append(bottom)
+        toolbar = Adw.ToolbarView(content=box)
+        toolbar.add_top_bar(Adw.HeaderBar())
+        self.set_child(toolbar)
+
+    def add_line(self, line):
+        end = self.buffer.get_end_iter()
+        self.buffer.insert(end, line + "\n")
+        mark = self.buffer.create_mark(None, self.buffer.get_end_iter(), False)
+        self.view.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+
+    def finish(self, code):
+        self.spinner.stop()
+        self.spinner.set_visible(False)
+        self.status.set_label("Finished." if code == 0 else
+                              "Something went wrong (code %d). Read the messages above." % code)
+        self.close_button.set_sensitive(True)
+        self.set_can_close(True)
+
+
+# ---------------------------------------------------------------------------
+# 4. MainWindow
+# ---------------------------------------------------------------------------
+
+GPU_CHOICES = [("Automatic (use the GPU if possible)", "auto"),
+               ("GPU only", "host"),
+               ("CPU only (slower)", "sw")]
+
+
+class MainWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title=APP_NAME, default_width=560, default_height=620)
+        self.helper = Helper()
+        self.busy = 0                  # number of long jobs running (the list does not refresh meanwhile)
+        self.image_built = True
+        self.instances = []
+
+        self.toasts = Adw.ToastOverlay()
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack.add_named(self._build_unlock_page(), "unlock")
+        self.stack.add_named(self._build_main_page(), "main")
+        self.toasts.set_child(self.stack)
+        self.set_content(self.toasts)
+        GLib.timeout_add_seconds(REFRESH_SECONDS, self._tick)
+
+    # ----- pages ---------------------------------------------------------
+
+    def _build_unlock_page(self):
+        self.unlock_page = Adw.StatusPage(
+            icon_name="dialog-password-symbolic", title="Administrator access needed",
+            description="Android containers need administrator rights. Press Unlock and your "
+                        "desktop will ask for your password. This program never sees it.")
+        self.unlock_button = Gtk.Button(label="Unlock", halign=Gtk.Align.CENTER)
+        self.unlock_button.add_css_class("suggested-action")
+        self.unlock_button.add_css_class("pill")
+        self.unlock_button.connect("clicked", self._on_unlock)
+        self.unlock_page.set_child(self.unlock_button)
+        return self.unlock_page
+
+    def _build_main_page(self):
+        header = Adw.HeaderBar()
+        new_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Android instance")
+        new_button.connect("clicked", lambda *_: self._on_new())
+        header.pack_start(new_button)
+        menu = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Menu")
+        popover = Gtk.Popover()
+        menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=6, margin_bottom=6,
+                           margin_start=6, margin_end=6)
+        for label, handler in (("Check my PC", self._on_doctor), ("Set up Android image", self._on_setup),
+                               ("Refresh now", lambda: self.refresh())):
+            button = Gtk.Button(label=label, has_frame=False)
+            button.connect("clicked", lambda _b, h=handler: (popover.popdown(), h()))
+            menu_box.append(button)
+        popover.set_child(menu_box)
+        menu.set_popover(popover)
+        header.pack_end(menu)
+
+        self.image_banner = Adw.Banner(title="The Android image has not been built yet.",
+                                       button_label="Set up now")
+        self.image_banner.connect("button-clicked", lambda *_: self._on_setup())
+        self.checks_banner = Adw.Banner(title="Your PC is missing something droidarm needs.",
+                                        button_label="Details")
+        self.checks_banner.connect("button-clicked", lambda *_: self._on_doctor())
+
+        self.list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, margin_top=12,
+                                    margin_bottom=12, margin_start=12, margin_end=12, valign=Gtk.Align.START)
+        self.list_box.add_css_class("boxed-list")
+        self.empty_page = Adw.StatusPage(icon_name="smartphone-symbolic", title="No Android instances yet",
+                                         description="Press the + button to create one.")
+        self.content_stack = Gtk.Stack()
+        self.content_stack.add_named(Gtk.ScrolledWindow(vexpand=True, child=self.list_box), "list")
+        self.content_stack.add_named(self.empty_page, "empty")
+
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for widget in (self.image_banner, self.checks_banner, self.content_stack):
+            column.append(widget)
+        toolbar = Adw.ToolbarView(content=column)
+        toolbar.add_top_bar(header)
+        return toolbar
+
+    # ----- unlocking -------------------------------------------------------
+
+    def _on_unlock(self, *_):
+        if not Helper.elevation_command():
+            self.unlock_page.set_description(
+                "pkexec was not found. Install polkit (for example: sudo pacman -S polkit), "
+                "or use droidarm in a terminal.")
+            return
+        self.unlock_button.set_sensitive(False)
+        self.unlock_page.set_description("Waiting for the password dialog...")
+        self.helper.start(self._on_helper_exit)
+        self.helper.run(["status", "--json"], on_done=None, on_line=self._first_status_line)
+
+    def _first_status_line(self, line):
+        self._apply_status(line)
+        self.stack.set_visible_child_name("main")
+
+    def _on_helper_exit(self, code):
+        """The helper stopped: the password dialog was cancelled, or something went wrong."""
+        self.stack.set_visible_child_name("unlock")
+        self.unlock_button.set_sensitive(True)
+        self.unlock_page.set_description(
+            "The password dialog was closed. Press Unlock to try again." if code in (126, 127)
+            else "The administrator helper stopped. Press Unlock to start it again.")
+
+    # ----- refreshing --------------------------------------------------------
+
+    def _tick(self):
+        if self.helper.running and not self.busy and self.is_visible():
+            self.refresh()
+        return True
+
+    def refresh(self):
+        if not self.helper.running:
+            return
+        lines = []
+        self.helper.run(["status", "--json"], on_line=lines.append,
+                        on_done=lambda code: self._apply_status("".join(lines)) if code == 0 else None)
+
+    def _apply_status(self, text):
+        try:
+            status = json.loads(text)
+        except ValueError:
+            return
+        self.image_built = status["image_built"]
+        self.instances = status["instances"]
+        self.image_banner.set_revealed(not self.image_built)
+        self.checks_banner.set_revealed(not all(check["ok"] for check in status["checks"]))
+        self._render_instances()
+
+    def _render_instances(self):
+        while (row := self.list_box.get_first_child()) is not None:
+            self.list_box.remove(row)
+        for item in self.instances:
+            self.list_box.append(self._make_row(item))
+        self.content_stack.set_visible_child_name("list" if self.instances else "empty")
+
+    def _make_row(self, item):
+        name, running = item["name"], item["state"] == "running"
+        row = Adw.ActionRow(title=name, subtitle="%s, adb port %d" % ("Running" if running else "Stopped", item["port"]))
+        row.add_prefix(Gtk.Image(icon_name="media-playback-start-symbolic" if running
+                                 else "media-playback-stop-symbolic"))
+
+        def button(label, icon, handler, css=None, tip=None):
+            widget = Gtk.Button(label=label) if label else Gtk.Button(icon_name=icon, tooltip_text=tip)
+            widget.set_valign(Gtk.Align.CENTER)
+            if css:
+                widget.add_css_class(css)
+            widget.connect("clicked", lambda *_: handler())
+            row.add_suffix(widget)
+
+        if running:
+            button("Open", None, lambda: self._on_open(item), css="suggested-action")
+            button(None, "media-playback-stop-symbolic", lambda: self._simple(["stop", name], "Stopped " + name),
+                   tip="Stop")
+        else:
+            button(None, "media-playback-start-symbolic", lambda: self._simple(["start", name], "Started " + name),
+                   tip="Start")
+        button(None, "user-trash-symbolic", lambda: self._on_delete(name), css="destructive-action", tip="Delete")
+        return row
+
+    # ----- actions -------------------------------------------------------------
+
+    def say(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text))
+
+    def _simple(self, args, success_text):
+        """Runs a quick command and shows the result as a message."""
+        self.busy += 1
+        lines = []
+
+        def done(code):
+            self.busy -= 1
+            self.say(success_text if code == 0 else (lines[-1] if lines else "That did not work."))
+            self.refresh()
+        self.helper.run(args, on_line=lines.append, on_done=done)
+
+    def _run_with_log(self, title, args, after=None):
+        """Runs a long job in a window that shows its output."""
+        dialog = LogDialog(title)
+        self.busy += 1
+
+        def done(code):
+            self.busy -= 1
+            dialog.finish(code)
+            self.refresh()
+            if after:
+                after(code)
+        dialog.present(self)
+        self.helper.run(args, on_line=dialog.add_line, on_done=done)
+
+    def _on_open(self, item):
+        if not shutil.which("scrcpy") or not shutil.which("adb"):
+            self.say("scrcpy and adb are needed. Press 'Check my PC' in the menu.")
+            return
+        address = "127.0.0.1:%d" % item["port"]
+
+        def launch():
+            subprocess.run(["adb", "connect", address], capture_output=True)
+            # Audio is off because scrcpy's default audio format is missing in this Android image.
+            subprocess.Popen(["scrcpy", "-s", address, "--no-audio", "--window-title", item["name"]],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        threading.Thread(target=launch, daemon=True).start()
+
+    def _on_doctor(self):
+        self._run_with_log("Check my PC", ["doctor"])
+
+    def _on_setup(self):
+        self._run_with_log("Setting up the Android image (a few minutes)", ["setup"])
+
+    def _on_delete(self, name):
+        dialog = Adw.AlertDialog(heading="Delete %s?" % name,
+                                 body="You can keep its apps and data in case you want them later.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("keep", "Delete, keep data")
+        dialog.add_response("all", "Delete everything")
+        dialog.set_response_appearance("all", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+
+        def answered(_dialog, response):
+            if response in ("keep", "all"):
+                extra = ["--keep-data"] if response == "keep" else []
+                self._simple(["remove", name] + extra, "Deleted " + name)
+        dialog.connect("response", answered)
+        dialog.present(self)
+
+    def _on_new(self):
+        if not self.image_built:
+            dialog = Adw.AlertDialog(heading="Set up the Android image first",
+                                     body="This is needed once. It downloads about 150 MB and takes a few minutes.")
+            dialog.add_response("cancel", "Not now")
+            dialog.add_response("setup", "Set up now")
+            dialog.set_response_appearance("setup", Adw.ResponseAppearance.SUGGESTED)
+            dialog.connect("response", lambda _d, r: self._on_setup() if r == "setup" else None)
+            dialog.present(self)
+            return
+
+        name = Adw.EntryRow(title="Name (optional, for example: work)")
+        width = Adw.SpinRow.new_with_range(240, 4096, 10)
+        width.set_title("Width")
+        width.set_value(720)
+        height = Adw.SpinRow.new_with_range(240, 4096, 10)
+        height.set_title("Height")
+        height.set_value(1280)
+        dpi = Adw.SpinRow.new_with_range(80, 640, 10)
+        dpi.set_title("Density (dpi)")
+        dpi.set_subtitle("A lower number makes the interface smaller")
+        dpi.set_value(240)
+        gpu = Adw.ComboRow(title="Graphics", model=Gtk.StringList.new([label for label, _ in GPU_CHOICES]))
+        group = Adw.PreferencesGroup()
+        for row in (name, width, height, dpi, gpu):
+            group.add(row)
+
+        dialog = Adw.Dialog(title="New Android instance", content_width=420)
+        header = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        cancel = Gtk.Button(label="Cancel")
+        create = Gtk.Button(label="Create")
+        create.add_css_class("suggested-action")
+        header.pack_start(cancel)
+        header.pack_end(create)
+        toolbar = Adw.ToolbarView(content=Gtk.Box(margin_top=12, margin_bottom=12, margin_start=12, margin_end=12))
+        toolbar.get_content().append(group)
+        toolbar.add_top_bar(header)
+        dialog.set_child(toolbar)
+        cancel.connect("clicked", lambda *_: dialog.close())
+
+        def do_create(*_):
+            args = ["create"]
+            if name.get_text().strip():
+                args.append(name.get_text().strip())
+            args += ["--width", str(int(width.get_value())), "--height", str(int(height.get_value())),
+                     "--dpi", str(int(dpi.get_value())), "--gpu", GPU_CHOICES[gpu.get_selected()][1]]
+            dialog.close()
+            self._run_with_log("Creating the Android instance", args)
+        create.connect("clicked", do_create)
+        dialog.present(self)
+
+
+# ---------------------------------------------------------------------------
+# 5. Start-up
+# ---------------------------------------------------------------------------
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        first_start = self.props.active_window is None
+        window = self.props.active_window or MainWindow(self)
+        window.present()
+        if first_start and "--unlock" in sys.argv:
+            window.unlock_button.emit("clicked")   # ask for administrator rights right away
+
+
+def install_launcher():
+    """Adds droidarm to your application menu (writes one file in your home folder)."""
+    folder = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "applications"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "droidarm.desktop"
+    target.write_text(
+        "[Desktop Entry]\nType=Application\nName=droidarm\n"
+        "Comment=Run Android apps on Linux\n"
+        "Exec=%s %s\nIcon=smartphone\nTerminal=false\nCategories=Utility;System;\n"
+        % (sys.executable, Path(__file__).resolve()))
+    print("Added %s. droidarm should now appear in your application menu." % target)
+
+
+if __name__ == "__main__":
+    if "--install-launcher" in sys.argv:
+        install_launcher()
+        sys.exit(0)
+    sys.exit(App().run([sys.argv[0]]))

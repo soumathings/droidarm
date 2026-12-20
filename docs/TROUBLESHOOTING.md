@@ -12,6 +12,16 @@ Android needs a Linux kernel feature called binder. Many kernels have it, some d
    `binder_linux` module (`sudo modprobe binder_linux`).
 3. Reboot into the new kernel and run `bin/droidarm doctor` again.
 
+## The window says "pkexec was not found", or no password dialog appears
+
+The window asks your desktop for administrator rights through polkit. Install it
+(for example `sudo pacman -S polkit`) and make sure your desktop runs a polkit authentication
+agent (KDE, GNOME and most others do). You can always use droidarm in a terminal instead.
+
+## The window does not start and mentions PyGObject or libadwaita
+
+Install the extra packages listed in the "Graphical interface" part of the README.
+
 ## The Android screen shows but graphics are slow
 
 Check which graphics mode the instance uses: `droidarm create` prints it when the instance is

@@ -57,6 +57,7 @@ source Mesa drivers. Otherwise Android draws everything on the CPU, which works 
 | Path | What it is |
 |---|---|
 | `bin/droidarm` | The command line tool (Python, no extra packages) |
+| `bin/droidarm-gui` | The optional window (GTK4 and libadwaita), see section 8 |
 | `shim/nbshim.c` | The native bridge described above |
 | `shim/build.sh` | Builds it with your own gcc |
 | `shim/third_party/jni.h` | Android's Java Native Interface header (Apache License 2.0) |
@@ -71,3 +72,17 @@ create` starts a container from that image with the right settings.
 * It does not fake Google's hardware attestation (Play Integrity). Apps that demand it can still
   refuse to run.
 * It does not copy anything from other emulators.
+
+## 8. The graphical interface and your password
+
+Containers need administrator rights, but a window should not collect your password. So:
+
+1. When you press **Unlock**, `droidarm-gui` starts `droidarm _helper` through `pkexec`. Your
+   desktop shows its normal password dialog and handles the password itself.
+2. The helper runs as an administrator and waits for short requests from the window over a
+   private pipe, such as `list` or `stop android1`. Only a fixed list of droidarm commands is
+   accepted, and nothing is run through a shell.
+3. The window turns the answers into the list you see. Opening a screen (scrcpy) runs as you, not
+   as an administrator.
+
+The helper stops when you close the window.

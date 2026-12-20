@@ -18,7 +18,8 @@ would rather not reboot into Windows just to run an app.
 * **GPU acceleration** when you have an AMD or Intel GPU (or the open source `nouveau` driver
   for NVIDIA).
 * **Google Play Store** and Play Services included.
-* **Beginner friendly.** `droidarm doctor` tells you what is missing and how to fix it.
+* **Beginner friendly.** `droidarm doctor` tells you what is missing and how to fix it, and there
+  is a simple window with buttons if you prefer not to use a terminal.
 
 ## Before you start
 
@@ -63,6 +64,28 @@ administrator rights because Android uses special parts of the Linux kernel.
 
 If you like, put `bin/droidarm` somewhere on your `PATH`, for example
 `ln -s "$PWD/bin/droidarm" ~/.local/bin/droidarm`, so you can type just `droidarm`.
+
+## Graphical interface (optional)
+
+If you prefer buttons to commands:
+
+```bash
+bin/droidarm gui
+```
+
+You can see, create, open, start, stop and delete instances, check your PC and build the image,
+all from one window. It needs two extra packages that the terminal tool does not:
+
+| Distribution | Install |
+|---|---|
+| Arch, CachyOS, Manjaro | `sudo pacman -S python-gobject libadwaita polkit` |
+| Debian, Ubuntu | `sudo apt install python3-gi gir1.2-adw-1 policykit-1` |
+| Fedora | `sudo dnf install python3-gobject libadwaita polkit` |
+
+The first time, press **Unlock**. Your desktop shows its own password dialog. droidarm never sees
+or stores your password: the desktop handles it and starts a small helper that does the
+administrator work. To add droidarm to your application menu, run
+`python3 bin/droidarm-gui --install-launcher`.
 
 ## Everyday commands
 
@@ -119,7 +142,7 @@ The longer, still beginner friendly explanation is in [docs/HOW-IT-WORKS.md](doc
 
 Everyone is welcome, including people who are new to open source. Start with
 [CONTRIBUTING.md](CONTRIBUTING.md). Good first jobs: testing on your distribution and GPU,
-improving these docs, and a graphical front end.
+improving these docs, and polishing the graphical interface.
 
 ## Credits
 

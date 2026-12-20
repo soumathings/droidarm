@@ -6,8 +6,10 @@ Read this before changing anything in this repository. Humans contributing by ha
 ## Project in one paragraph
 
 droidarm runs Android 13 in containers on Linux, makes ARM-only apps work, and supports several
-instances. The main program is `bin/droidarm` (Python, standard library only). The helper
-library is in `shim/` (C, built with the host gcc). Docs are in `README.md` and `docs/`.
+instances. The main program is `bin/droidarm` (Python, standard library only). The optional
+window is `bin/droidarm-gui` (Python with GTK4 and libadwaita); it only runs `droidarm` commands
+and must never duplicate their logic. The helper library is in `shim/` (C, built with the host
+gcc). Docs are in `README.md` and `docs/`.
 
 ## Rules
 
@@ -42,6 +44,8 @@ library is in `shim/` (C, built with the host gcc). Docs are in `README.md` and 
 
 * `python3 -m py_compile bin/droidarm` passes and `bin/droidarm --help` works.
 * If you touched `shim/`, run `sh shim/build.sh` and check that it builds.
+* If you touched `bin/droidarm-gui`, run it and look at the result. Do not take screenshots of
+  the whole desktop (they can show private things); render only the app's own window.
 * If you touched instance handling, test `create`, `list`, `stop`, `start` and `remove` on a
   real instance and say in your summary what you did and did not test.
 * Update `README.md` or `docs/` when behaviour changes.

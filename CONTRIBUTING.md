@@ -9,7 +9,8 @@ bug in the docs, so please open an issue.
   Include the output of `bin/droidarm doctor`.
 * **Improve the docs.** If you got stuck, write down what would have helped you.
 * **Fix a bug or add a feature.** Small, focused changes are easiest to review.
-* **Ideas worth trying:** a graphical front end, support for more GPUs, a distribution package.
+* **Ideas worth trying:** polishing the graphical interface (icons, translations), support for
+  more GPUs, a distribution package.
 
 ## Getting set up
 
@@ -21,8 +22,10 @@ bin/droidarm setup
 bin/droidarm create test
 ```
 
-The whole program is one Python file, `bin/droidarm`. It reads top to bottom: settings, helpers,
-one function per command, then the command line parser. The helper library lives in `shim/`.
+The command line tool is one Python file, `bin/droidarm`. It reads top to bottom: settings,
+helpers, one function per command, then the command line parser. The optional window is
+`bin/droidarm-gui`; it does not duplicate any logic, it just runs `droidarm` commands. The helper
+library lives in `shim/`.
 
 ## Making a change
 
