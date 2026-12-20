@@ -74,17 +74,43 @@ NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
 # 2. Helpers
 # ---------------------------------------------------------------------------
 
-def real_home():
-    """Home folder of the person using the PC (also correct when started with sudo)."""
-    sudo_user = os.environ.get("SUDO_USER")
-    if os.geteuid() == 0 and sudo_user:
-        return Path(pwd.getpwnam(sudo_user).pw_dir)
-    return Path.home()
+def real_user():
+    """The person using the PC. Also correct when droidarm was started with sudo or pkexec."""
+    if os.geteuid() == 0:
+        if os.environ.get("SUDO_USER"):
+            return pwd.getpwnam(os.environ["SUDO_USER"])
+        if os.environ.get("PKEXEC_UID"):
+            return pwd.getpwuid(int(os.environ["PKEXEC_UID"]))
+    return pwd.getpwuid(os.getuid())
 
 
-DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or real_home() / ".local" / "share") / "droidarm"
+def data_home():
+    """Where droidarm keeps its files. Set DROIDARM_DATA_HOME to use another folder."""
+    if os.environ.get("DROIDARM_DATA_HOME"):
+        return Path(os.environ["DROIDARM_DATA_HOME"])
+    base = os.environ.get("XDG_DATA_HOME") or Path(real_user().pw_dir) / ".local" / "share"
+    return Path(base) / "droidarm"
+
+
+DATA_HOME = data_home()
 BUILD_DIR = DATA_HOME / "build"
 INSTANCES_DIR = DATA_HOME / "instances"
+
+
+def hand_back(path, recursive=False):
+    """When running as root for someone else, give our files back to that person.
+
+    Otherwise the files droidarm creates in your home folder would belong to root and you
+    could not change or delete them later.
+    """
+    if os.geteuid() != 0:
+        return
+    owner = real_user()
+    if owner.pw_uid == 0:
+        return
+    targets = [path] + (list(path.rglob("*")) if recursive else [])
+    for target in targets:
+        os.chown(target, owner.pw_uid, owner.pw_gid, follow_symlinks=False)
 
 
 def say(text=""):
@@ -205,37 +231,40 @@ def android_properties():
 # 3. Commands
 # ---------------------------------------------------------------------------
 
-def cmd_doctor(_args):
-    """Checks that your PC has everything needed and says how to fix what is missing."""
-    problems = 0
-
-    def check(label, ok, fix=""):
-        nonlocal problems
-        say("  [%s] %s" % ("ok" if ok else "!!", label))
-        if not ok:
-            problems += 1
-            say("       How to fix: " + fix)
-
-    say("Checking your PC...")
-    check("64-bit Intel/AMD processor", platform.machine() == "x86_64",
-          "droidarm currently supports x86_64 PCs only.")
-    check("podman (runs the containers)", shutil.which("podman") is not None,
-          "Install podman with your package manager, for example: sudo pacman -S podman")
-    check("adb (talks to Android)", shutil.which("adb") is not None,
-          "Install the Android platform tools, for example: sudo pacman -S android-tools")
-    check("scrcpy (shows the Android screen)", shutil.which("scrcpy") is not None,
-          "Install scrcpy with your package manager, for example: sudo pacman -S scrcpy")
-    check("gcc (builds the small bridge library)", shutil.which("gcc") is not None,
-          "Install a C compiler, for example: sudo pacman -S gcc")
-    check("sudo (containers need administrator rights)", shutil.which("sudo") is not None or os.geteuid() == 0,
-          "Install sudo, or run droidarm as root.")
+def run_checks():
+    """Looks at your PC. Returns a list of (what was checked, did it pass, how to fix it)."""
     try:
         binder = "binder" in Path("/proc/filesystems").read_text().split()
     except OSError:
         binder = False
-    check("kernel has Android 'binder' support", binder,
-          "Use a kernel with binder enabled (for example linux-zen or linux-cachyos), or load the "
-          "binder_linux module. See docs/TROUBLESHOOTING.md.")
+    return [
+        ("64-bit Intel/AMD processor", platform.machine() == "x86_64",
+         "droidarm currently supports x86_64 PCs only."),
+        ("podman (runs the containers)", shutil.which("podman") is not None,
+         "Install podman with your package manager, for example: sudo pacman -S podman"),
+        ("adb (talks to Android)", shutil.which("adb") is not None,
+         "Install the Android platform tools, for example: sudo pacman -S android-tools"),
+        ("scrcpy (shows the Android screen)", shutil.which("scrcpy") is not None,
+         "Install scrcpy with your package manager, for example: sudo pacman -S scrcpy"),
+        ("gcc (builds the small bridge library)", shutil.which("gcc") is not None,
+         "Install a C compiler, for example: sudo pacman -S gcc"),
+        ("sudo (containers need administrator rights)", shutil.which("sudo") is not None or os.geteuid() == 0,
+         "Install sudo, or run droidarm as root."),
+        ("kernel has Android 'binder' support", binder,
+         "Use a kernel with binder enabled (for example linux-zen or linux-cachyos), or load the "
+         "binder_linux module. See docs/TROUBLESHOOTING.md."),
+    ]
+
+
+def cmd_doctor(_args):
+    """Checks that your PC has everything needed and says how to fix what is missing."""
+    say("Checking your PC...")
+    problems = 0
+    for label, ok, fix in run_checks():
+        say("  [%s] %s" % ("ok" if ok else "!!", label))
+        if not ok:
+            problems += 1
+            say("       How to fix: " + fix)
     node, info = find_gpu()
     say("  [%s] GPU acceleration: %s" % ("ok" if node else "--", ("%s (%s)" % (node, info)) if node
                                          else info + ". Instances will use the CPU for graphics."))
@@ -244,6 +273,27 @@ def cmd_doctor(_args):
         say("%d problem(s) found. Fix them, then run 'droidarm doctor' again." % problems)
         return 1
     say("Everything looks good. Next step: droidarm setup")
+    return 0
+
+
+def image_is_built():
+    return shutil.which("podman") is not None and podman("image", "exists", IMAGE, check=False).returncode == 0
+
+
+def cmd_status(args):
+    """Prints a summary of your PC, the image and the instances (--json for programs)."""
+    node, info = find_gpu()
+    status = {
+        "checks": [{"label": l, "ok": ok, "fix": fix} for l, ok, fix in run_checks()],
+        "gpu": {"device": node, "info": info},
+        "image_built": image_is_built(),
+        "instances": list_instances() if shutil.which("podman") else [],
+    }
+    if args.json:
+        say(json.dumps(status))
+    else:
+        say("Image built: %s" % ("yes" if status["image_built"] else "no (run: droidarm setup)"))
+        say("Instances: %d" % len(status["instances"]))
     return 0
 
 
@@ -284,6 +334,8 @@ def cmd_setup(_args):
     say("Step 4 of 4: building the Android image (a few minutes)")
     podman("pull", "--platform", "linux/amd64", BASE_IMAGE)
     podman("build", "--platform", "linux/amd64", "-t", IMAGE, str(context))
+    hand_back(DATA_HOME)
+    hand_back(BUILD_DIR, recursive=True)
     say()
     say("Done. Create your first instance with: droidarm create")
     return 0
@@ -333,6 +385,8 @@ def cmd_create(args):
 
     data_dir = INSTANCES_DIR / name / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
+    for folder in (DATA_HOME, INSTANCES_DIR, INSTANCES_DIR / name, data_dir):
+        hand_back(folder)
 
     podman("run", "-d", "--name", container_name(name),
            "--label", LABEL + "=1", "--label", "%s.port=%d" % (LABEL, port),
@@ -358,10 +412,13 @@ def cmd_create(args):
     return 0
 
 
-def cmd_list(_args):
+def cmd_list(args):
     """Shows your instances."""
     need("podman", "Run 'droidarm doctor' for help.")
     instances = list_instances()
+    if args.json:
+        say(json.dumps(instances))
+        return 0
     if not instances:
         say("No instances yet. Create one with: droidarm create")
         return 0
@@ -428,6 +485,57 @@ def cmd_remove(args):
     return 0
 
 
+# Commands the graphical program is allowed to run through the helper (see cmd_helper).
+HELPER_ALLOWED = {"list", "status", "create", "start", "stop", "remove", "setup", "doctor"}
+
+
+def cmd_helper(_args):
+    """(internal) Lets the graphical program run droidarm commands with administrator rights.
+
+    The graphical program starts this once, through the desktop's own password dialog (pkexec),
+    so your password never passes through droidarm. It then sends one JSON request per line on
+    standard input, for example {"id": 1, "args": ["list", "--json"]}, and gets back lines
+    like {"id": 1, "line": "some output"} and finally {"id": 1, "done": 0}.
+    Only the commands in HELPER_ALLOWED can be run, and nothing is run through a shell.
+    """
+    if os.geteuid() != 0:
+        fail("The helper needs administrator rights. It is started for you by droidarm-gui.")
+    script = str(Path(__file__).resolve())
+    environment = dict(os.environ, PYTHONUNBUFFERED="1")
+
+    def reply(message):
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+    for raw in sys.stdin:
+        try:
+            request = json.loads(raw)
+            request_id, argv = request["id"], request["args"]
+            valid = (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)
+                     and argv[0] in HELPER_ALLOWED)
+        except (ValueError, KeyError, TypeError):
+            reply({"id": None, "done": 2, "line": "Bad request"})
+            continue
+        if not valid:
+            reply({"id": request_id, "done": 2, "line": "That command is not allowed here."})
+            continue
+        if argv[0] == "remove" and "--yes" not in argv:
+            argv.append("--yes")  # the graphical program asks the person before sending this
+        child = subprocess.Popen([sys.executable, script] + argv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 env=environment)
+        for line in child.stdout:
+            reply({"id": request_id, "line": line.rstrip("\n")})
+        reply({"id": request_id, "done": child.wait()})
+    return 0
+
+
+def cmd_gui(_args):
+    """Opens the graphical interface (needs python3-gi and libadwaita, see README.md)."""
+    gui = REPO_ROOT / "bin" / "droidarm-gui"
+    os.execv(sys.executable, [sys.executable, str(gui)])
+
+
 # ---------------------------------------------------------------------------
 # 4. Command line
 # ---------------------------------------------------------------------------
@@ -458,13 +566,18 @@ def main():
     create.add_argument("--port", type=int, help="adb port (default: first free port from %d)" % FIRST_ADB_PORT)
     create.add_argument("--no-wait", action="store_true", help="do not wait for Android to finish starting")
 
-    add("list", cmd_list)
+    add("list", cmd_list).add_argument("--json", action="store_true", help="print machine readable output")
     for name, function in (("start", cmd_start), ("stop", cmd_stop), ("open", cmd_open)):
         add(name, function).add_argument("name")
 
     adb_cmd = add("adb", cmd_adb)
     adb_cmd.add_argument("name")
     adb_cmd.add_argument("adb_args", nargs=argparse.REMAINDER)
+
+    add("status", cmd_status).add_argument("--json", action="store_true", help="print machine readable output")
+    add("gui", cmd_gui)
+    helper_parser = commands.add_parser("_helper")  # no help text: hidden from --help
+    helper_parser.set_defaults(run=cmd_helper)
 
     remove = add("remove", cmd_remove)
     remove.add_argument("name")
