@@ -30,6 +30,9 @@ from pathlib import Path
 # 1. Settings
 # ---------------------------------------------------------------------------
 
+# Shown by "droidarm --version".
+VERSION = "0.1.0"
+
 # The folder that holds shim/, docs/ and bin/ (this file lives in bin/).
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -544,6 +547,7 @@ def main():
     parser = argparse.ArgumentParser(
         prog="droidarm",
         description="Run Android apps on Linux, including apps that only ship ARM code.")
+    parser.add_argument("--version", action="version", version="droidarm " + VERSION)
     commands = parser.add_subparsers(dest="command", metavar="command")
     commands.required = True
 

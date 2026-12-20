@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=droidarm
+Comment=Run Android apps on Linux, including ARM only apps
+Exec=droidarm-gui
+Icon=smartphone
+Terminal=false
+Categories=Utility;System;
+Keywords=android;apk;emulator;arm;container;

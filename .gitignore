@@ -4,3 +4,8 @@ shim/out/
 *.so
 *.apk
 *.zip
+# Files makepkg creates when you build the package
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/droidarm/
+packaging/arch/*.pkg.tar.*

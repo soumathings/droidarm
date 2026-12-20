@@ -1,0 +1,55 @@
+# Maintainer: soumathings
+#
+# Builds the latest commit from GitHub. To try it:
+#   git clone https://github.com/soumathings/droidarm.git
+#   cd droidarm/packaging/arch
+#   makepkg -si
+pkgname=droidarm-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc='Run Android apps on Linux, including ARM only apps, with several instances'
+arch=('x86_64')
+url='https://github.com/soumathings/droidarm'
+license=('MIT')
+# gcc is needed at run time: "droidarm setup" builds a small helper library on your PC.
+depends=('python' 'podman' 'android-tools' 'scrcpy' 'gcc' 'sudo')
+makedepends=('git')
+optdepends=('python-gobject: graphical interface (droidarm gui)'
+            'libadwaita: graphical interface (droidarm gui)'
+            'polkit: password dialog used by the graphical interface')
+provides=('droidarm')
+conflicts=('droidarm')
+source=("droidarm::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/droidarm"
+  # Version like r12.a1b2c3d: number of commits, then the short commit id.
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+package() {
+  cd "$srcdir/droidarm"
+
+  # Everything lives in one folder so the tool finds its shim/ folder next to bin/.
+  # The commands in /usr/bin are symlinks into it (the tool follows them).
+  local lib="$pkgdir/usr/lib/droidarm"
+  install -Dm755 bin/droidarm       "$lib/bin/droidarm"
+  install -Dm755 bin/droidarm-gui   "$lib/bin/droidarm-gui"
+  install -Dm755 shim/build.sh      "$lib/shim/build.sh"
+  install -Dm644 shim/nbshim.c      "$lib/shim/nbshim.c"
+  install -Dm644 shim/third_party/jni.h        "$lib/shim/third_party/jni.h"
+  install -Dm644 shim/third_party/README.md    "$lib/shim/third_party/README.md"
+
+  install -d "$pkgdir/usr/bin"
+  ln -s ../lib/droidarm/bin/droidarm     "$pkgdir/usr/bin/droidarm"
+  ln -s ../lib/droidarm/bin/droidarm-gui "$pkgdir/usr/bin/droidarm-gui"
+
+  install -Dm644 packaging/droidarm.desktop "$pkgdir/usr/share/applications/droidarm.desktop"
+
+  install -Dm644 README.md        "$pkgdir/usr/share/doc/droidarm/README.md"
+  install -Dm644 CONTRIBUTING.md  "$pkgdir/usr/share/doc/droidarm/CONTRIBUTING.md"
+  install -Dm644 docs/HOW-IT-WORKS.md     "$pkgdir/usr/share/doc/droidarm/HOW-IT-WORKS.md"
+  install -Dm644 docs/TROUBLESHOOTING.md  "$pkgdir/usr/share/doc/droidarm/TROUBLESHOOTING.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
