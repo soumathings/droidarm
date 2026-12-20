@@ -39,6 +39,22 @@ On other distributions use the same package names with your package manager (for
 Not sure what you have? Run `bin/droidarm doctor` after step 1 below. It checks everything and
 prints the fix for each problem.
 
+## Install on Arch Linux (optional)
+
+On Arch, CachyOS, Manjaro and similar, you can install droidarm as a normal package instead of
+running it from a folder:
+
+```bash
+git clone https://github.com/soumathings/droidarm.git
+cd droidarm/packaging/arch
+makepkg -si
+```
+
+This builds and installs the package `droidarm-git`. It puts `droidarm` and `droidarm-gui` on
+your `PATH` and adds droidarm to your application menu. After that, type `droidarm` instead of
+`bin/droidarm` in the commands below. To remove it later: `sudo pacman -R droidarm-git`.
+More detail is in [packaging/arch/README.md](packaging/arch/README.md).
+
 ## Quick start
 
 ```bash
@@ -62,7 +78,7 @@ bin/droidarm open android1
 You will be asked for your password a few times. That is `sudo`: the containers need
 administrator rights because Android uses special parts of the Linux kernel.
 
-If you like, put `bin/droidarm` somewhere on your `PATH`, for example
+If you did not install the package, you can put `bin/droidarm` somewhere on your `PATH`, for example
 `ln -s "$PWD/bin/droidarm" ~/.local/bin/droidarm`, so you can type just `droidarm`.
 
 ## Graphical interface (optional)

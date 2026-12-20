@@ -589,7 +589,12 @@ def main():
     remove.add_argument("--yes", action="store_true", help="do not ask for confirmation")
 
     args = parser.parse_args()
-    sys.exit(args.run(args))
+    try:
+        sys.exit(args.run(args))
+    except BrokenPipeError:
+        # Output was piped into something that stopped reading (for example "| head"). That is fine.
+        sys.stderr.close()
+        sys.exit(0)
 
 
 if __name__ == "__main__":
