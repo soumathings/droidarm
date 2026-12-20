@@ -100,8 +100,34 @@ all from one window. It needs two extra packages that the terminal tool does not
 
 The first time, press **Unlock**. Your desktop shows its own password dialog. droidarm never sees
 or stores your password: the desktop handles it and starts a small helper that does the
-administrator work. To add droidarm to your application menu, run
-`python3 bin/droidarm-gui --install-launcher`.
+administrator work.
+
+Click **Open** on a running instance (or click its row) to see the Android screen in its own
+window. A new instance opens its screen as soon as it has finished starting. Both the droidarm
+window and the Android screens use the droidarm icon in your taskbar.
+
+To add droidarm and its icon to your application menu, run
+`python3 bin/droidarm-gui --install-launcher`. The Arch package does this for you.
+
+### Skip the password prompt (optional)
+
+If you would rather not use the dialog every time, you can turn it off:
+
+```bash
+droidarm install-permission     # shows exactly what it will add, then asks you to confirm
+droidarm remove-permission      # undoes it
+```
+
+This adds one small file, `/etc/polkit-1/rules.d/50-droidarm.rules`. It names your user and one
+exact command, so nothing else is opened up.
+
+**Be aware of the trade-off.** The helper can create privileged containers, which is as powerful
+as being root. With this file in place, anything that takes over your user account can use it
+without a password. Only turn it on for a PC you trust.
+
+It only works when droidarm is installed where only root can edit it, such as the Arch package.
+A copy in your home folder is refused, because anything able to edit that copy would also get
+root. It is off by default, and the Arch package does not turn it on for you.
 
 ## Everyday commands
 

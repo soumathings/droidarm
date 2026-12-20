@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -533,6 +534,77 @@ def cmd_helper(_args):
     return 0
 
 
+# ---- optional: let the graphical program skip the password prompt ----
+
+PERMISSION_FILE = "/etc/polkit-1/rules.d/50-droidarm.rules"
+PERMISSION_MARKER = "Managed by droidarm"
+
+
+def is_root_owned(path):
+    """True when only root can change this file or any folder above it (so nobody can swap it)."""
+    path = Path(path).resolve()
+    for item in [path] + list(path.parents):
+        info = item.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            return False
+    return True
+
+
+def permission_rule(user, program):
+    """Text of the polkit rule. It names one user and one exact command, nothing else."""
+    return """// %s. Remove it with: droidarm remove-permission
+// Lets the user %s start "droidarm _helper" without typing a password, when sitting at the PC.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("command_line") == %s &&
+        subject.user == %s && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});
+""" % (PERMISSION_MARKER, user, json.dumps("%s _helper" % program), json.dumps(user))
+
+
+def cmd_install_permission(args):
+    """Optional. Lets the droidarm window start without asking for your password every time."""
+    program = Path(__file__).resolve()
+    if not is_root_owned(program):
+        fail("this copy of droidarm (%s) can be edited by a normal user, so a password free rule "
+             "for it would be unsafe.\nInstall droidarm as a package first (see the Arch section in "
+             "the README), or put it in a folder only root can change." % program)
+    user = real_user().pw_name
+    rule = permission_rule(user, program)
+    say("This adds one file, %s:\n" % PERMISSION_FILE)
+    say(rule)
+    say("What it means: the user '%s' can open the droidarm window's administrator helper without a "
+        "password. The helper can create privileged containers, which is as powerful as being root. "
+        "Anyone who gets control of your user account could use it. Only turn this on for a PC you "
+        "trust." % user)
+    if not args.yes and input("\nAdd this file? Type yes to continue: ").strip().lower() != "yes":
+        fail("cancelled, nothing was changed.")
+    exists = subprocess.run(as_root(["test", "-e", PERMISSION_FILE])).returncode == 0
+    if exists and subprocess.run(as_root(["grep", "-q", PERMISSION_MARKER, PERMISSION_FILE])).returncode != 0:
+        fail("%s already exists and was not made by droidarm. Not touching it." % PERMISSION_FILE)
+    with tempfile.TemporaryDirectory() as folder:
+        draft = Path(folder) / "rule"
+        draft.write_text(rule)
+        subprocess.run(as_root(["install", "-m", "644", "-o", "root", "-g", "root", str(draft), PERMISSION_FILE]),
+                       check=True)
+    say("Done. Next time, the droidarm window starts without asking for a password.")
+    say("To undo it: droidarm remove-permission")
+
+
+def cmd_remove_permission(_args):
+    """Undo install-permission: the window asks for your password again."""
+    exists = subprocess.run(as_root(["test", "-e", PERMISSION_FILE])).returncode == 0
+    if not exists:
+        say("Nothing to remove, the password free rule is not installed.")
+        return
+    if subprocess.run(as_root(["grep", "-q", PERMISSION_MARKER, PERMISSION_FILE])).returncode != 0:
+        fail("%s was not made by droidarm. Not touching it." % PERMISSION_FILE)
+    subprocess.run(as_root(["rm", "-f", PERMISSION_FILE]), check=True)
+    say("Removed. The droidarm window will ask for your password again.")
+
+
 def cmd_gui(_args):
     """Opens the graphical interface (needs python3-gi and libadwaita, see README.md)."""
     gui = REPO_ROOT / "bin" / "droidarm-gui"
@@ -580,6 +652,9 @@ def main():
 
     add("status", cmd_status).add_argument("--json", action="store_true", help="print machine readable output")
     add("gui", cmd_gui)
+    allow = add("install-permission", cmd_install_permission)
+    allow.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    add("remove-permission", cmd_remove_permission)
     helper_parser = commands.add_parser("_helper")  # no help text: hidden from --help
     helper_parser.set_defaults(run=cmd_helper)
 

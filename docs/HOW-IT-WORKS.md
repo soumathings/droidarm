@@ -86,3 +86,12 @@ Containers need administrator rights, but a window should not collect your passw
    as an administrator.
 
 The helper stops when you close the window.
+
+### The optional password free rule
+
+`droidarm install-permission` writes one polkit rule. The window starts the helper with exactly
+`pkexec /path/to/droidarm _helper`, and the rule answers "yes" only when all of these are true:
+the action is `pkexec`, the command line is that exact text, the user is the one named in the
+file, and that user is sitting at the PC (a local, active session). The rule is refused for any
+copy of droidarm that a normal user can edit, because editing the copy would then be a way to
+become root. `droidarm remove-permission` deletes the file, but only if droidarm made it.

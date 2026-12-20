@@ -22,7 +22,8 @@ If you only want the package file, run `makepkg` and install it later with
 |---|---|
 | `/usr/bin/droidarm`, `/usr/bin/droidarm-gui` | The commands (links into `/usr/lib/droidarm`) |
 | `/usr/lib/droidarm/` | The program and the `shim/` sources, kept together |
-| `/usr/share/applications/droidarm.desktop` | The application menu entry |
+| `/usr/share/applications/io.github.soumathings.droidarm.desktop` | The application menu entry |
+| `/usr/share/icons/hicolor/` | The droidarm icon |
 | `/usr/share/doc/droidarm/` | The documentation |
 
 Your instances and the Android image are not part of the package. They live in your own home

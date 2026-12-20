@@ -18,6 +18,7 @@ How to read this file:
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,7 @@ try:
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, GLib, Gtk
+    from gi.repository import Adw, Gdk, GLib, Gtk
 except (ImportError, ValueError):
     print("The graphical interface needs PyGObject and libadwaita.\n"
           "  Arch and derivatives:  sudo pacman -S python-gobject libadwaita\n"
@@ -53,6 +54,23 @@ def data_home():
         return Path(os.environ["DROIDARM_DATA_HOME"])
     base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
     return Path(base) / "droidarm"
+
+
+ICON_NAME = "droidarm"   # matches data/icons/hicolor/.../droidarm.svg
+
+
+def source_icon_dir():
+    """Icons that ship next to the program (used when running from a downloaded folder)."""
+    return CLI.parent.parent / "data" / "icons"
+
+
+def icon_png():
+    """Path of the 256 pixel icon, or None. Used for the Android screen windows."""
+    for folder in (source_icon_dir(), Path("/usr/share/icons")):
+        png = folder / "hicolor" / "256x256" / "apps" / (ICON_NAME + ".png")
+        if png.exists():
+            return png
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -86,8 +104,12 @@ class Helper:
         elevate = self.elevation_command()
         if elevate is None:
             return False
-        command = elevate + ["env", "DROIDARM_DATA_HOME=" + str(data_home()),
-                             sys.executable, str(CLI), "_helper"]
+        if elevate == ["pkexec"] and "DROIDARM_DATA_HOME" not in os.environ:
+            # The plain form. An optional polkit rule (droidarm install-permission) matches it exactly.
+            command = ["pkexec", str(CLI), "_helper"]
+        else:
+            command = elevate + ["env", "DROIDARM_DATA_HOME=" + str(data_home()),
+                                 sys.executable, str(CLI), "_helper"]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.on_exit = on_exit
@@ -335,6 +357,8 @@ class MainWindow(Adw.ApplicationWindow):
             row.add_suffix(widget)
 
         if running:
+            row.set_activatable(True)    # clicking the row itself also opens the screen
+            row.connect("activated", lambda *_: self._on_open(item))
             button("Open", None, lambda: self._on_open(item), css="suggested-action")
             button(None, "media-playback-stop-symbolic", lambda: self._simple(["stop", name], "Stopped " + name),
                    tip="Stop")
@@ -361,30 +385,61 @@ class MainWindow(Adw.ApplicationWindow):
         self.helper.run(args, on_line=lines.append, on_done=done)
 
     def _run_with_log(self, title, args, after=None):
-        """Runs a long job in a window that shows its output."""
+        """Runs a long job in a window that shows its output.
+
+        If you pass "after", it is called with the exit code and the list of output lines.
+        """
         dialog = LogDialog(title)
         self.busy += 1
+        lines = []
+
+        def on_line(line):
+            lines.append(line)
+            dialog.add_line(line)
 
         def done(code):
             self.busy -= 1
             dialog.finish(code)
             self.refresh()
             if after:
-                after(code)
+                after(code, lines)
         dialog.present(self)
-        self.helper.run(args, on_line=dialog.add_line, on_done=done)
+        self.helper.run(args, on_line=on_line, on_done=done)
 
     def _on_open(self, item):
+        """Shows the Android screen of an instance in its own window (using scrcpy)."""
         if not shutil.which("scrcpy") or not shutil.which("adb"):
             self.say("scrcpy and adb are needed. Press 'Check my PC' in the menu.")
             return
-        address = "127.0.0.1:%d" % item["port"]
+        name, address = item["name"], "127.0.0.1:%d" % item["port"]
+
+        environment = dict(os.environ)
+        # Same app id as this window, so the taskbar groups them and shows the droidarm icon.
+        environment["SDL_APP_ID"] = APP_ID
+        png = icon_png()
+        if png:
+            # scrcpy looks for a file called scrcpy.png in this folder, so we give it our icon.
+            icon_dir = data_home() / "icon"
+            icon_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(png, icon_dir / "scrcpy.png")
+            environment["SCRCPY_ICON_DIR"] = str(icon_dir)
+        log_file = data_home() / "logs" / (name + "-screen.log")
+        log_file.parent.mkdir(parents=True, exist_ok=True)
 
         def launch():
             subprocess.run(["adb", "connect", address], capture_output=True)
-            # Audio is off because scrcpy's default audio format is missing in this Android image.
-            subprocess.Popen(["scrcpy", "-s", address, "--no-audio", "--window-title", item["name"]],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(log_file, "w") as log:
+                # Audio is off because scrcpy's default audio format is missing in this Android image.
+                process = subprocess.Popen(
+                    ["scrcpy", "-s", address, "--no-audio", "--window-title", name],
+                    stdout=log, stderr=subprocess.STDOUT, env=environment)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                return   # still running after 5 seconds, so the window is open
+            if process.returncode != 0:
+                last = log_file.read_text().strip().splitlines()[-1:] or ["unknown error"]
+                GLib.idle_add(self.say, "Could not open the screen: %s (log: %s)" % (last[0], log_file))
         threading.Thread(target=launch, daemon=True).start()
 
     def _on_doctor(self):
@@ -456,7 +511,17 @@ class MainWindow(Adw.ApplicationWindow):
             args += ["--width", str(int(width.get_value())), "--height", str(int(height.get_value())),
                      "--dpi", str(int(dpi.get_value())), "--gpu", GPU_CHOICES[gpu.get_selected()][1]]
             dialog.close()
-            self._run_with_log("Creating the Android instance", args)
+
+            def open_new_instance(code, lines):
+                """When creation worked, show the new Android screen right away."""
+                if code != 0:
+                    return
+                for line in lines:
+                    found = re.search(r"Instance '([^']+)' created \(adb port (\d+)\)", line)
+                    if found:
+                        self._on_open({"name": found.group(1), "port": int(found.group(2))})
+                        return
+            self._run_with_log("Creating the Android instance", args, after=open_new_instance)
         create.connect("clicked", do_create)
         dialog.present(self)
 
@@ -469,6 +534,13 @@ class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
 
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        display = Gdk.Display.get_default()
+        if display and source_icon_dir().exists():
+            Gtk.IconTheme.get_for_display(display).add_search_path(str(source_icon_dir()))
+        Gtk.Window.set_default_icon_name(ICON_NAME)
+
     def do_activate(self):
         first_start = self.props.active_window is None
         window = self.props.active_window or MainWindow(self)
@@ -478,16 +550,33 @@ class App(Adw.Application):
 
 
 def install_launcher():
-    """Adds droidarm to your application menu (writes one file in your home folder)."""
-    folder = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "applications"
+    """Adds droidarm and its icon to your application menu (writes a few files in your home folder).
+
+    The menu entry is named after the app id, which is how the taskbar knows that the window
+    belongs to this entry and shows its icon.
+    """
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    for relative in ("scalable/apps/%s.svg" % ICON_NAME, "256x256/apps/%s.png" % ICON_NAME):
+        source = source_icon_dir() / "hicolor" / relative
+        if source.exists():
+            target = base / "icons" / "hicolor" / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    folder = base / "applications"
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / "droidarm.desktop"
+    old_entry = folder / "droidarm.desktop"      # name used by earlier versions
+    if old_entry.exists() and "droidarm-gui" in old_entry.read_text():
+        old_entry.unlink()
+    target = folder / (APP_ID + ".desktop")
     target.write_text(
         "[Desktop Entry]\nType=Application\nName=droidarm\n"
-        "Comment=Run Android apps on Linux\n"
-        "Exec=%s %s\nIcon=smartphone\nTerminal=false\nCategories=Utility;System;\n"
-        % (sys.executable, Path(__file__).resolve()))
-    print("Added %s. droidarm should now appear in your application menu." % target)
+        "Comment=Run Android apps on Linux, including ARM only apps\n"
+        'Exec="%s" "%s"\nIcon=%s\nTerminal=false\nCategories=Utility;\n'
+        "StartupWMClass=%s\n" % (sys.executable, Path(__file__).resolve(), ICON_NAME, APP_ID))
+    if shutil.which("gtk-update-icon-cache"):
+        subprocess.run(["gtk-update-icon-cache", "-q", "-f", "-t", str(base / "icons" / "hicolor")],
+                       capture_output=True)
+    print("Added %s. droidarm should now appear in your application menu with its icon." % target)
 
 
 if __name__ == "__main__":

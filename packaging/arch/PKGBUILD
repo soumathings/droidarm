@@ -5,7 +5,7 @@
 #   cd droidarm/packaging/arch
 #   makepkg -si
 pkgname=droidarm-git
-pkgver=r0.0000000
+pkgver=r8.67f42ba
 pkgrel=1
 pkgdesc='Run Android apps on Linux, including ARM only apps, with several instances'
 arch=('x86_64')
@@ -45,7 +45,13 @@ package() {
   ln -s ../lib/droidarm/bin/droidarm     "$pkgdir/usr/bin/droidarm"
   ln -s ../lib/droidarm/bin/droidarm-gui "$pkgdir/usr/bin/droidarm-gui"
 
-  install -Dm644 packaging/droidarm.desktop "$pkgdir/usr/share/applications/droidarm.desktop"
+  # The menu entry is named after the app id so the taskbar can match windows to it and show the icon.
+  install -Dm644 packaging/io.github.soumathings.droidarm.desktop \
+    "$pkgdir/usr/share/applications/io.github.soumathings.droidarm.desktop"
+  install -Dm644 data/icons/hicolor/scalable/apps/droidarm.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/droidarm.svg"
+  install -Dm644 data/icons/hicolor/256x256/apps/droidarm.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/droidarm.png"
 
   install -Dm644 README.md        "$pkgdir/usr/share/doc/droidarm/README.md"
   install -Dm644 CONTRIBUTING.md  "$pkgdir/usr/share/doc/droidarm/CONTRIBUTING.md"
