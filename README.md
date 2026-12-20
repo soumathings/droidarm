@@ -111,7 +111,9 @@ To add droidarm and its icon to your application menu, run
 
 ### Skip the password prompt (optional)
 
-If you would rather not use the dialog every time, you can turn it off:
+If you would rather not use the dialog every time, you can turn it off. The easy way is the
+button in the window's title bar. It shows an orange warning sign while the mode is off and a green
+tick once it is on. Clicking it explains the risk and asks you to confirm. From a terminal:
 
 ```bash
 droidarm install-permission     # shows exactly what it will add, then asks you to confirm

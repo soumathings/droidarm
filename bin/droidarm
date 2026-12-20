@@ -292,6 +292,8 @@ def cmd_status(args):
         "gpu": {"device": node, "info": info},
         "image_built": image_is_built(),
         "instances": list_instances() if shutil.which("podman") else [],
+        # Is the optional password free rule installed? Only root can look, so a normal run says None.
+        "permission": permission_is_ours() if os.geteuid() == 0 else None,
     }
     if args.json:
         say(json.dumps(status))
@@ -490,7 +492,8 @@ def cmd_remove(args):
 
 
 # Commands the graphical program is allowed to run through the helper (see cmd_helper).
-HELPER_ALLOWED = {"list", "status", "create", "start", "stop", "remove", "setup", "doctor"}
+HELPER_ALLOWED = {"list", "status", "create", "start", "stop", "remove", "setup", "doctor",
+                  "install-permission", "remove-permission"}
 
 
 def cmd_helper(_args):
@@ -562,6 +565,13 @@ polkit.addRule(function (action, subject) {
     }
 });
 """ % (PERMISSION_MARKER, user, json.dumps("%s _helper" % program), json.dumps(user))
+
+
+def permission_is_ours():
+    """True when the password free rule exists and was made by droidarm."""
+    if subprocess.run(as_root(["test", "-e", PERMISSION_FILE])).returncode != 0:
+        return False
+    return subprocess.run(as_root(["grep", "-q", PERMISSION_MARKER, PERMISSION_FILE])).returncode == 0
 
 
 def cmd_install_permission(args):

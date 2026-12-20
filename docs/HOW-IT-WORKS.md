@@ -94,4 +94,6 @@ The helper stops when you close the window.
 the action is `pkexec`, the command line is that exact text, the user is the one named in the
 file, and that user is sitting at the PC (a local, active session). The rule is refused for any
 copy of droidarm that a normal user can edit, because editing the copy would then be a way to
-become root. `droidarm remove-permission` deletes the file, but only if droidarm made it.
+become root. `droidarm remove-permission` deletes the file, but only if droidarm made it. The window's title bar
+button runs these same two commands through the helper, and learns whether the rule is installed from
+the `permission` field of `droidarm status --json` (only the helper can see that folder).

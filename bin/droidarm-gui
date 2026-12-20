@@ -262,6 +262,14 @@ class MainWindow(Adw.ApplicationWindow):
         menu.set_popover(popover)
         header.pack_end(menu)
 
+        # Warning sign while the password free mode is off, a tick once it is on.
+        self.permission_known = False
+        self.permission_on = False
+        self.permission_button = Gtk.Button(icon_name="dialog-warning-symbolic")
+        self.permission_button.connect("clicked", lambda *_: self._on_permission())
+        header.pack_end(self.permission_button)
+        self._show_permission()
+
         self.image_banner = Adw.Banner(title="The Android image has not been built yet.",
                                        button_label="Set up now")
         self.image_banner.connect("button-clicked", lambda *_: self._on_setup())
@@ -324,11 +332,60 @@ class MainWindow(Adw.ApplicationWindow):
         self.helper.run(["status", "--json"], on_line=lines.append,
                         on_done=lambda code: self._apply_status("".join(lines)) if code == 0 else None)
 
+    def _show_permission(self):
+        """Sets the icon and hint of the password free button to match what is installed."""
+        button = self.permission_button
+        for name in ("warning", "success"):
+            button.remove_css_class(name)
+        if self.permission_on:
+            button.set_icon_name("object-select-symbolic")
+            button.add_css_class("success")
+            button.set_tooltip_text("Password free mode is ON. Click to turn it off.")
+        else:
+            button.set_icon_name("dialog-warning-symbolic")
+            button.add_css_class("warning")
+            button.set_tooltip_text("Password free mode is off. Click to read what it does and turn it on.")
+
+    def _on_permission(self):
+        """Asks before turning the password free mode on or off."""
+        if self.permission_on:
+            dialog = Adw.AlertDialog(
+                heading="Turn off password free mode?",
+                body="The droidarm window will ask for your password again.")
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("go", "Turn off")
+            args, done_text = ["remove-permission"], "Password free mode is off."
+        else:
+            dialog = Adw.AlertDialog(
+                heading="Turn on password free mode?",
+                body="This adds one file to your system settings, so the droidarm window starts "
+                     "without asking for your password.\n\n"
+                     "Warning: the helper can create privileged containers, which is as powerful as "
+                     "being root. Anyone who takes over your user account could use it without a "
+                     "password. Only turn this on for a PC you trust.\n\n"
+                     "It only works when droidarm is installed where only root can edit it, such as "
+                     "the Arch package.")
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("go", "Turn on")
+            dialog.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+            args, done_text = ["install-permission", "--yes"], "Password free mode is on."
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def answered(_dialog, response):
+            if response == "go":
+                self._simple(args, done_text)
+        dialog.connect("response", answered)
+        dialog.present(self)
+
     def _apply_status(self, text):
         try:
             status = json.loads(text)
         except ValueError:
             return
+        if status.get("permission") is not None:
+            self.permission_on = bool(status["permission"])
+            self._show_permission()
         self.image_built = status["image_built"]
         self.instances = status["instances"]
         self.image_banner.set_revealed(not self.image_built)
@@ -380,7 +437,10 @@ class MainWindow(Adw.ApplicationWindow):
 
         def done(code):
             self.busy -= 1
-            self.say(success_text if code == 0 else (lines[-1] if lines else "That did not work."))
+            # On a refusal the useful text is the line starting with "Error:", not the last line.
+            errors = [line for line in lines if line.startswith("Error:")]
+            self.say(success_text if code == 0 else
+                     (errors[-1] if errors else (lines[-1] if lines else "That did not work.")))
             self.refresh()
         self.helper.run(args, on_line=lines.append, on_done=done)
 
