@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""droidarm: run Android apps on Linux inside containers, including apps that only ship ARM code.
+
+Run "droidarm --help" to see the commands, or read README.md for a step by step guide.
+
+How it is organised (read top to bottom):
+  1. Settings you may want to change        (the constants right below)
+  2. Small helpers                          (run commands, find folders, pick a GPU)
+  3. One function per command               (cmd_doctor, cmd_setup, cmd_create, ...)
+  4. The command line parser                (main)
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# 1. Settings
+# ---------------------------------------------------------------------------
+
+# The folder that holds shim/, docs/ and bin/ (this file lives in bin/).
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Android image used as the starting point (an Android 13 build for x86_64 PCs).
+BASE_IMAGE = "docker.io/redroid/redroid:13.0.0-latest"
+
+# Name of the image this tool builds for you.
+IMAGE = "localhost/droidarm/android13:latest"
+
+# Google apps (Play Store and Play Services) built for ARM. Downloaded once by "droidarm setup".
+# The file is checked against this hash. If the hash does not match, setup stops.
+GAPPS_URL = ("https://github.com/s1204IT/MindTheGappsBuilder/releases/download/20240226/"
+             "MindTheGapps-13.0.0-arm64-20240226.zip")
+GAPPS_SHA256 = "84711c1cf319699b0af0bf9d82d0d3beb3c10d408c9cb11d335801576efac640"
+
+# Containers made by this tool are named PREFIX + your name, and carry this label.
+CONTAINER_PREFIX = "droidarm-"
+LABEL = "droidarm"
+
+# The first instance uses this adb port, the next one uses the following free port, and so on.
+FIRST_ADB_PORT = 5555
+
+# Default screen for new instances. Change with --width, --height and --dpi.
+DEFAULT_WIDTH = 720
+DEFAULT_HEIGHT = 1280
+DEFAULT_DPI = 240
+
+# CPU types Android is told about. ARM comes first so apps prefer their ARM build.
+# x86 stays in the list because the Android system itself runs on x86_64 and needs it to boot.
+ABI_LIST = "arm64-v8a,armeabi-v7a,armeabi,x86_64,x86"
+ABI_LIST_32 = "armeabi-v7a,armeabi,x86"
+ABI_LIST_64 = "arm64-v8a,x86_64"
+ABI_PREFIXES = ("ro.product.cpu", "ro.system.product.cpu", "ro.vendor.product.cpu", "ro.odm.product.cpu")
+
+# GPU drivers that work with the host graphics mode (they all come from the open source Mesa project).
+MESA_DRIVERS = {"amdgpu", "radeon", "i915", "xe", "nouveau"}
+
+NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+
+
+# ---------------------------------------------------------------------------
+# 2. Helpers
+# ---------------------------------------------------------------------------
+
+def real_home():
+    """Home folder of the person using the PC (also correct when started with sudo)."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if os.geteuid() == 0 and sudo_user:
+        return Path(pwd.getpwnam(sudo_user).pw_dir)
+    return Path.home()
+
+
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or real_home() / ".local" / "share") / "droidarm"
+BUILD_DIR = DATA_HOME / "build"
+INSTANCES_DIR = DATA_HOME / "instances"
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def fail(text):
+    print("Error: " + text, file=sys.stderr)
+    sys.exit(1)
+
+
+def need(tool, hint):
+    if shutil.which(tool) is None:
+        fail("'%s' was not found. %s" % (tool, hint))
+
+
+def as_root(command):
+    """Containers need administrator rights (they use the kernel's Android features).
+
+    Normally sudo asks for your password in the terminal. Programs without a terminal (a launcher
+    or a script) can set SUDO_ASKPASS to a helper program, and sudo will use that instead.
+    """
+    if os.geteuid() == 0:
+        return command
+    return ["sudo"] + (["-A"] if os.environ.get("SUDO_ASKPASS") else []) + command
+
+
+def podman(*args, capture=False, check=True):
+    result = subprocess.run(as_root(["podman"] + list(args)), text=True, capture_output=capture)
+    if check and result.returncode != 0:
+        fail("podman %s failed.%s" % (args[0], "\n" + result.stderr.strip() if capture else ""))
+    return result
+
+
+def adb(address, *args, capture=True):
+    return subprocess.run(["adb", "-s", address] + list(args), text=True, capture_output=capture)
+
+
+def container_name(name):
+    return CONTAINER_PREFIX + name
+
+
+def list_instances():
+    """Returns a list of dicts: name, state, port."""
+    result = podman("ps", "-a", "--filter", "label=" + LABEL, "--format", "json", capture=True)
+    found = []
+    for item in json.loads(result.stdout or "[]"):
+        full_name = (item.get("Names") or [""])[0]
+        labels = item.get("Labels") or {}
+        found.append({
+            "name": full_name[len(CONTAINER_PREFIX):],
+            "state": item.get("State", "unknown"),
+            "port": int(labels.get(LABEL + ".port", 0)),
+        })
+    return sorted(found, key=lambda i: i["port"])
+
+
+def find_instance(name):
+    for instance in list_instances():
+        if instance["name"] == name:
+            return instance
+    fail("There is no instance called '%s'. Run 'droidarm list' to see your instances." % name)
+
+
+def port_is_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        return sock.connect_ex(("127.0.0.1", port)) != 0
+
+
+def pick_port(used_ports):
+    port = FIRST_ADB_PORT
+    while port in used_ports or not port_is_free(port):
+        port += 1
+    return port
+
+
+def find_gpu():
+    """Looks for a GPU that works in host mode. Returns (device path, driver) or (None, reason)."""
+    nodes = sorted(Path("/sys/class/drm").glob("renderD*"))
+    if not nodes:
+        return None, "no GPU render device found"
+    seen = []
+    for node in nodes:
+        try:
+            driver = (node / "device" / "driver").resolve().name
+        except OSError:
+            continue
+        seen.append(driver)
+        if driver in MESA_DRIVERS:
+            return "/dev/dri/" + node.name, driver
+    if "nvidia" in seen:
+        return None, "only the proprietary NVIDIA driver was found (not supported, see docs/TROUBLESHOOTING.md)"
+    return None, "no supported GPU driver found (found: %s)" % ", ".join(seen or ["none"])
+
+
+def wait_for_boot(port, seconds=240):
+    address = "127.0.0.1:%d" % port
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        subprocess.run(["adb", "connect", address], capture_output=True)
+        out = adb(address, "shell", "getprop", "sys.boot_completed").stdout.strip()
+        if out == "1":
+            return True
+        time.sleep(3)
+    return False
+
+
+def android_properties():
+    props = ["ro.dalvik.vm.native.bridge=libnbshim.so", "ro.product.cpu.abi=arm64-v8a"]
+    for prefix in ABI_PREFIXES:
+        props += ["%s.abilist=%s" % (prefix, ABI_LIST),
+                  "%s.abilist32=%s" % (prefix, ABI_LIST_32),
+                  "%s.abilist64=%s" % (prefix, ABI_LIST_64)]
+    return props
+
+
+# ---------------------------------------------------------------------------
+# 3. Commands
+# ---------------------------------------------------------------------------
+
+def cmd_doctor(_args):
+    """Checks that your PC has everything needed and says how to fix what is missing."""
+    problems = 0
+
+    def check(label, ok, fix=""):
+        nonlocal problems
+        say("  [%s] %s" % ("ok" if ok else "!!", label))
+        if not ok:
+            problems += 1
+            say("       How to fix: " + fix)
+
+    say("Checking your PC...")
+    check("64-bit Intel/AMD processor", platform.machine() == "x86_64",
+          "droidarm currently supports x86_64 PCs only.")
+    check("podman (runs the containers)", shutil.which("podman") is not None,
+          "Install podman with your package manager, for example: sudo pacman -S podman")
+    check("adb (talks to Android)", shutil.which("adb") is not None,
+          "Install the Android platform tools, for example: sudo pacman -S android-tools")
+    check("scrcpy (shows the Android screen)", shutil.which("scrcpy") is not None,
+          "Install scrcpy with your package manager, for example: sudo pacman -S scrcpy")
+    check("gcc (builds the small bridge library)", shutil.which("gcc") is not None,
+          "Install a C compiler, for example: sudo pacman -S gcc")
+    check("sudo (containers need administrator rights)", shutil.which("sudo") is not None or os.geteuid() == 0,
+          "Install sudo, or run droidarm as root.")
+    try:
+        binder = "binder" in Path("/proc/filesystems").read_text().split()
+    except OSError:
+        binder = False
+    check("kernel has Android 'binder' support", binder,
+          "Use a kernel with binder enabled (for example linux-zen or linux-cachyos), or load the "
+          "binder_linux module. See docs/TROUBLESHOOTING.md.")
+    node, info = find_gpu()
+    say("  [%s] GPU acceleration: %s" % ("ok" if node else "--", ("%s (%s)" % (node, info)) if node
+                                         else info + ". Instances will use the CPU for graphics."))
+    say()
+    if problems:
+        say("%d problem(s) found. Fix them, then run 'droidarm doctor' again." % problems)
+        return 1
+    say("Everything looks good. Next step: droidarm setup")
+    return 0
+
+
+def cmd_setup(_args):
+    """Builds the bridge library and the Android image. Run this once."""
+    need("podman", "Run 'droidarm doctor' for help.")
+    need("gcc", "Run 'droidarm doctor' for help.")
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+
+    say("Step 1 of 4: building the bridge library")
+    shim_dir = BUILD_DIR / "shim"
+    subprocess.run(["sh", str(REPO_ROOT / "shim" / "build.sh"), str(shim_dir)], check=True)
+
+    say("Step 2 of 4: downloading the Google apps package (about 150 MB, only the first time)")
+    archive = BUILD_DIR / "gapps.zip"
+    if not archive.exists() or sha256_of(archive) != GAPPS_SHA256:
+        urllib.request.urlretrieve(GAPPS_URL, str(archive))
+    if sha256_of(archive) != GAPPS_SHA256:
+        archive.unlink()
+        fail("The downloaded file does not match the expected checksum, so it was deleted. "
+             "Try again later. Nothing was installed.")
+
+    say("Step 3 of 4: preparing the image files")
+    context = BUILD_DIR / "image"
+    if context.exists():
+        shutil.rmtree(context)
+    (context / "gapps").mkdir(parents=True)
+    with zipfile.ZipFile(archive) as bundle:
+        wanted = [n for n in bundle.namelist() if n.startswith("system/")]
+        bundle.extractall(context / "gapps", members=wanted)
+    shutil.copy(shim_dir / "libnbshim.so", context / "libnbshim.so")
+    (context / "Dockerfile").write_text(
+        "FROM %s\n"
+        "COPY gapps /\n"
+        "COPY --chmod=755 libnbshim.so /system/lib64/libnbshim.so\n"
+        'ENTRYPOINT ["/init", "androidboot.hardware=redroid", "ro.setupwizard.mode=DISABLED"]\n' % BASE_IMAGE)
+
+    say("Step 4 of 4: building the Android image (a few minutes)")
+    podman("pull", "--platform", "linux/amd64", BASE_IMAGE)
+    podman("build", "--platform", "linux/amd64", "-t", IMAGE, str(context))
+    say()
+    say("Done. Create your first instance with: droidarm create")
+    return 0
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def cmd_create(args):
+    """Creates and starts a new Android instance."""
+    need("podman", "Run 'droidarm doctor' for help.")
+    existing = list_instances()
+    taken_names = {i["name"] for i in existing}
+
+    name = args.name
+    if name is None:
+        number = 1
+        while "android%d" % number in taken_names:
+            number += 1
+        name = "android%d" % number
+    if not NAME_PATTERN.match(name):
+        fail("Names may use lowercase letters, digits, '-' and '_' (and must start with a letter or digit).")
+    if name in taken_names:
+        fail("An instance called '%s' already exists." % name)
+
+    image_check = podman("image", "exists", IMAGE, check=False)
+    if image_check.returncode != 0:
+        fail("The Android image has not been built yet. Run 'droidarm setup' first.")
+
+    port = args.port or pick_port({i["port"] for i in existing})
+
+    gpu_args = []
+    if args.gpu in ("auto", "host"):
+        node, info = find_gpu()
+        if node:
+            gpu_args = ["androidboot.redroid_gpu_mode=host", "androidboot.redroid_gpu_node=" + node]
+            say("Using the GPU (%s, driver %s)." % (node, info))
+        elif args.gpu == "host":
+            fail("GPU mode was requested but %s." % info)
+        else:
+            say("No supported GPU found (%s). Using the CPU for graphics." % info)
+
+    data_dir = INSTANCES_DIR / name / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    podman("run", "-d", "--name", container_name(name),
+           "--label", LABEL + "=1", "--label", "%s.port=%d" % (LABEL, port),
+           # --pids-limit=0 removes podman's default cap. Without it Android can run out of threads.
+           "--pids-limit=0", "--privileged",
+           # Only this PC can reach adb. Never expose adb to your network.
+           "-p", "127.0.0.1:%d:5555" % port,
+           "-v", "%s:/data" % data_dir,
+           IMAGE,
+           "androidboot.redroid_width=%d" % args.width,
+           "androidboot.redroid_height=%d" % args.height,
+           "androidboot.redroid_dpi=%d" % args.dpi,
+           *gpu_args, *android_properties())
+
+    say("Instance '%s' created (adb port %d)." % (name, port))
+    if args.no_wait:
+        return 0
+    say("Waiting for Android to start (first start takes 30 to 90 seconds)...")
+    if not wait_for_boot(port):
+        say("Android did not finish starting in time. Try 'droidarm open %s' in a minute." % name)
+        return 1
+    say("Ready. Open its screen with: droidarm open %s" % name)
+    return 0
+
+
+def cmd_list(_args):
+    """Shows your instances."""
+    need("podman", "Run 'droidarm doctor' for help.")
+    instances = list_instances()
+    if not instances:
+        say("No instances yet. Create one with: droidarm create")
+        return 0
+    say("%-16s %-10s %s" % ("NAME", "STATE", "ADB PORT"))
+    for item in instances:
+        say("%-16s %-10s %d" % (item["name"], item["state"], item["port"]))
+    return 0
+
+
+def cmd_start(args):
+    """Starts a stopped instance."""
+    find_instance(args.name)
+    podman("start", container_name(args.name), capture=True)
+    say("Started '%s'." % args.name)
+    return 0
+
+
+def cmd_stop(args):
+    """Stops an instance. Its apps and data are kept."""
+    find_instance(args.name)
+    # Android ignores the polite stop signal, so we only wait 2 seconds before stopping it for real.
+    podman("stop", "-t", "2", container_name(args.name), capture=True)
+    say("Stopped '%s'." % args.name)
+    return 0
+
+
+def cmd_open(args):
+    """Shows the Android screen in a window."""
+    need("scrcpy", "Run 'droidarm doctor' for help.")
+    need("adb", "Run 'droidarm doctor' for help.")
+    instance = find_instance(args.name)
+    if instance["state"] != "running":
+        fail("'%s' is not running. Start it with: droidarm start %s" % (args.name, args.name))
+    address = "127.0.0.1:%d" % instance["port"]
+    subprocess.run(["adb", "connect", address], capture_output=True)
+    # Audio is off because scrcpy's default audio format is missing from this Android image.
+    return subprocess.run(["scrcpy", "-s", address, "--no-audio", "--window-title", args.name]).returncode
+
+
+def cmd_adb(args):
+    """Runs an adb command for one instance, for example: droidarm adb android1 shell"""
+    need("adb", "Run 'droidarm doctor' for help.")
+    instance = find_instance(args.name)
+    address = "127.0.0.1:%d" % instance["port"]
+    subprocess.run(["adb", "connect", address], capture_output=True)
+    return subprocess.run(["adb", "-s", address] + args.adb_args).returncode
+
+
+def cmd_remove(args):
+    """Deletes an instance (and, unless you ask otherwise, its data)."""
+    find_instance(args.name)
+    data_dir = INSTANCES_DIR / args.name
+    if not args.yes:
+        what = "the instance" if args.keep_data else "the instance AND all its apps and data"
+        if input("Delete %s '%s'? Type 'yes' to confirm: " % (what, args.name)).strip().lower() != "yes":
+            say("Cancelled.")
+            return 1
+    podman("rm", "-f", "-t", "0", container_name(args.name), capture=True)
+    if not args.keep_data and data_dir.exists():
+        # Safety check: only ever delete inside our own instances folder.
+        if INSTANCES_DIR.resolve() in data_dir.resolve().parents:
+            subprocess.run(as_root(["rm", "-rf", str(data_dir)]), check=True)
+    say("Removed '%s'." % args.name)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Command line
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="droidarm",
+        description="Run Android apps on Linux, including apps that only ship ARM code.")
+    commands = parser.add_subparsers(dest="command", metavar="command")
+    commands.required = True
+
+    def add(name, function):
+        sub = commands.add_parser(name, help=function.__doc__.splitlines()[0], description=function.__doc__)
+        sub.set_defaults(run=function)
+        return sub
+
+    add("doctor", cmd_doctor)
+    add("setup", cmd_setup)
+
+    create = add("create", cmd_create)
+    create.add_argument("name", nargs="?", help="name for the instance (default: android1, android2, ...)")
+    create.add_argument("--width", type=int, default=DEFAULT_WIDTH)
+    create.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
+    create.add_argument("--dpi", type=int, default=DEFAULT_DPI,
+                        help="lower number = smaller interface (default %d)" % DEFAULT_DPI)
+    create.add_argument("--gpu", choices=["auto", "host", "sw"], default="auto",
+                        help="auto: use the GPU if supported; host: require it; sw: use the CPU")
+    create.add_argument("--port", type=int, help="adb port (default: first free port from %d)" % FIRST_ADB_PORT)
+    create.add_argument("--no-wait", action="store_true", help="do not wait for Android to finish starting")
+
+    add("list", cmd_list)
+    for name, function in (("start", cmd_start), ("stop", cmd_stop), ("open", cmd_open)):
+        add(name, function).add_argument("name")
+
+    adb_cmd = add("adb", cmd_adb)
+    adb_cmd.add_argument("name")
+    adb_cmd.add_argument("adb_args", nargs=argparse.REMAINDER)
+
+    remove = add("remove", cmd_remove)
+    remove.add_argument("name")
+    remove.add_argument("--keep-data", action="store_true", help="delete the instance but keep its data folder")
+    remove.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+
+    args = parser.parse_args()
+    sys.exit(args.run(args))
+
+
+if __name__ == "__main__":
+    main()
